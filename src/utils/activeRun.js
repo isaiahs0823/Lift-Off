@@ -47,6 +47,9 @@ export function sanitizeActiveRun(raw) {
       // current unsaved set draft) — see TrainingExerciseCard's draft autosave. Keyed by the
       // exercise's index within `exercises`, cleared the moment that slot's exercise is finished.
       draftByIndex: raw.draftByIndex && typeof raw.draftByIndex === "object" ? raw.draftByIndex : {},
+      // Skip Exercise — which slots are marked "not today," keyed by workoutSlotId (see
+      // skipWorkoutExercise's own comment). Every run started before this existed simply has none.
+      skipped: raw.skipped && typeof raw.skipped === "object" ? raw.skipped : {},
       updatedAt: typeof raw.updatedAt === "string" ? raw.updatedAt : (typeof raw.startedAt === "string" ? raw.startedAt : new Date().toISOString()),
       summaryId: raw.summaryId ?? null,
       coachHistoryId: raw.coachHistoryId ?? null,

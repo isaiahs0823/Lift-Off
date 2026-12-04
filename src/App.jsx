@@ -40,6 +40,8 @@ import {
   Layers,
   BarChart3,
   Type,
+  SkipForward,
+  Undo2,
 } from "lucide-react";
 import { SlideInPanel } from "./components/SlideInPanel.jsx";
 import MissionTab from "./components/MissionTab.jsx";
@@ -125,7 +127,7 @@ import { useSupabaseAuth } from "./hooks/useSupabaseAuth.js";
 import { pushWorkoutDataToSupabase, pullWorkoutDataFromSupabase, mergeRemoteIntoLocal } from "./utils/supabaseSync.js";
 import { initialSyncStatus, markSyncStarted, markSyncSuccess, markSyncFailure, MAX_SYNC_ATTEMPTS, retryDelayMs } from "./utils/syncStatus.js";
 import { pushPhotosToSupabase, pullNewPhotosFromSupabase } from "./utils/photoStorage.js";
-import { newWorkoutId, hasUnfinishedWorkout, workoutLogId, collectConfirmedWorkout, completeWorkoutState, advanceProgramForWorkout, writeWorkoutCompletion, stampWorkoutDraft, workoutEntryKey, recoverWorkoutCheckpoint, swapWorkoutExercise } from "./utils/workoutIntegrity.js";
+import { newWorkoutId, hasUnfinishedWorkout, workoutLogId, collectConfirmedWorkout, completeWorkoutState, advanceProgramForWorkout, writeWorkoutCompletion, stampWorkoutDraft, workoutEntryKey, recoverWorkoutCheckpoint, swapWorkoutExercise, skipWorkoutExercise, unskipWorkoutExercise } from "./utils/workoutIntegrity.js";
 import {
   SET_TYPES,
   PROGRAM_ROLES,
@@ -1754,6 +1756,13 @@ function buildSessionSummary(run, allLogs, priorSessions, exMap) {
     // Travel/Alternate Gym mode (task Part 3) — whole-session, defaults to "normal" for every
     // run that predates this. Read by workoutRecap.js's "ALTERNATE GYM SESSION" note.
     sessionContext: sanitizeSessionContext(run.sessionContext),
+    // Skip Exercise — purely informational. Never touches workingSets/totalVolume/exerciseCount/
+    // PRs above, all of which are derived only from `entries` — a skipped exercise is never in
+    // that list. This is just so the athlete can see, after the fact, which scheduled movements
+    // they didn't do today, instead of the workout quietly looking like it was never scheduled.
+    skippedExercises: (run.exercises || [])
+      .map((slot, idx) => (run.skipped?.[slot.workoutSlotId] ? (run.swaps?.[idx] ?? slot.exId) : null))
+      .filter(Boolean),
   };
 }
 
@@ -2342,6 +2351,7 @@ export default function LiftLog() {
       exercises: plan.exercises.map((slot) => ({ ...slot, workoutSlotId: newWorkoutId() })),
       sessionEntries: [],
       swaps: {},
+      skipped: {},
       finished: false,
       returnTab: fromTab,
       programContext: programContext ? {
@@ -2540,6 +2550,15 @@ export default function LiftLog() {
   const addRunExercise = (exId) => {
     setActiveRun((run) => ({ ...run, exercises: [...run.exercises, { exId, sets: 3, workoutSlotId: newWorkoutId() }] }));
   };
+  // Skip Exercise — "not today," recorded but never logged or counted (see skipWorkoutExercise's
+  // own comment). Neither direction touches state.logs, so unlike swap/remove there's nothing
+  // that can conflict with durable history — no try/catch needed around either call.
+  const skipRunExercise = (index) => {
+    setActiveRun((run) => skipWorkoutExercise(run, index));
+  };
+  const unskipRunExercise = (index) => {
+    setActiveRun((run) => unskipWorkoutExercise(run, index));
+  };
   // Swipe-to-remove (task: "BRK Active Workout — Swipe to Remove Exercise") — removes one slot
   // from the in-progress run, today-only: this only ever mutates activeRun.exercises, the
   // program/template/plan itself is never touched, so nothing changes there unless the athlete
@@ -2561,8 +2580,12 @@ export default function LiftLog() {
     const reindex = (idx) => (idx > index ? idx - 1 : idx);
     setActiveRun((run) => {
       if (!run) return run;
+      const removedSlotId = run.exercises[index]?.workoutSlotId;
+      const skipped = { ...run.skipped };
+      if (removedSlotId) delete skipped[removedSlotId]; // keyed by workoutSlotId — never reindexed, just dropped
       return {
         ...run,
+        skipped,
         exercises: run.exercises.filter((_, i) => i !== index),
         sessionEntries: run.sessionEntries.filter((se) => se.index !== index).map((se) => ({ ...se, index: reindex(se.index) })),
         draftByIndex: Object.fromEntries(
@@ -2914,6 +2937,8 @@ export default function LiftLog() {
             onSwap={swapRunExercise}
             onAddExercise={addRunExercise}
             onRemoveExercise={removeRunExercise}
+            onSkipExercise={skipRunExercise}
+            onUnskipExercise={unskipRunExercise}
             onSplitEquipmentSwitch={splitExerciseForEquipmentSwitch}
             onReopen={reopenRun}
             onLoggedSet={bumpRestTimer}
@@ -4835,6 +4860,7 @@ function TrainingExerciseCard({
   allExercises,
   onSaved,
   onSwap,
+  onSkip,
   onSetSaved,
   draft,
   onDraftChange,
@@ -5234,6 +5260,23 @@ function TrainingExerciseCard({
     onSaved?.(entry);
   };
 
+  // Skip Exercise (task: "I want to stop doing an exercise without losing anything I've already
+  // done") — a single, always-visible entry point that closes out whatever's left of THIS
+  // exercise. Two cases, both already-safe existing code paths, never a new one:
+  //   - Nothing confirmed yet: onSkip() -> skipWorkoutExercise (marks the slot "Skipped",
+  //     nothing logged, nothing counted).
+  //   - 1+ sets confirmed: finishExercise() -> the exact same path "Finish exercise now" already
+  //     takes, building a real history entry from precisely what was confirmed. No new sets are
+  //     ever fabricated for the unperformed remainder; "Partially completed" (shown in the
+  //     exercise list) is purely a DISPLAY label derived by comparing the saved entry's set count
+  //     against this slot's prescribed target — never a stored flag.
+  const [skipConfirmOpen, setSkipConfirmOpen] = useState(false);
+  const confirmSkip = () => {
+    setSkipConfirmOpen(false);
+    if (confirmedSets.length > 0) finishExercise();
+    else onSkip?.();
+  };
+
   // Mid-exercise equipment switch, after sets are already logged (task sections 9/10) — gated
   // behind a confirmation (see pendingEquipmentSwitch below) rather than applied immediately like
   // the "nothing logged yet" case, since it finishes whatever's confirmed as a real entry under
@@ -5379,6 +5422,18 @@ function TrainingExerciseCard({
           )}
         </div>
       </PhotoHero>
+      {/* Skip Exercise — a peer action to Swap exercise, same visual weight, distinct icon and
+          label so neither is mistaken for the other. Always visible on the active card regardless
+          of whether any sets are confirmed yet — the confirmation dialog is what actually decides
+          what happens, not whether the button even appears. */}
+      {onSkip && (
+        <button
+          onClick={() => setSkipConfirmOpen(true)}
+          className="w-full flex items-center justify-center gap-1.5 text-[11px] uppercase tracking-widest font-bold text-v5-subtext hover:text-v5-red py-0.5"
+        >
+          <SkipForward size={12} /> Skip exercise
+        </button>
+      )}
       {onSwap && (
         <button
           onClick={() => setSwapOpen(true)}
@@ -5991,6 +6046,39 @@ function TrainingExerciseCard({
           </div>
         </div>
       )}
+
+      {/* Skip Exercise confirmation — the same copy whether or not anything's confirmed yet,
+          since "the remaining sets" reads correctly either way (all of them, or whatever's left
+          after what's already confirmed). Understandable at a glance, no jargon. */}
+      {skipConfirmOpen && (
+        <div
+          className="fixed inset-0 z-40 bg-black/85 flex items-end sm:items-center justify-center"
+          onClick={() => setSkipConfirmOpen(false)}
+        >
+          <div
+            className="w-full sm:max-w-xs sm:mx-4 bg-v5-elevated border border-white/10 sm:border rounded-t-2xl sm:rounded-2xl p-5 space-y-4"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div className="text-sm text-v5-text">
+              Are you sure you want to skip the remaining sets for this exercise?
+            </div>
+            <div className="flex gap-2">
+              <button
+                onClick={() => setSkipConfirmOpen(false)}
+                className="flex-1 py-3 text-xs uppercase tracking-widest font-bold border border-white/10 text-v5-subtext hover:border-v5-red/40"
+              >
+                Cancel
+              </button>
+              <button
+                onClick={confirmSkip}
+                className="flex-1 py-3 text-xs uppercase tracking-widest font-bold border bg-v5-red border-v5-red text-white hover:opacity-90"
+              >
+                Skip Remaining Sets
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
       {historySheetOpen && (
         <ExerciseHistorySheet exId={exId} exMap={exMap} state={state} onClose={() => setHistorySheetOpen(false)} />
       )}
@@ -6131,6 +6219,8 @@ function GuidedRunView({
   onSaveTemporaryProfile,
   onUpdateSessionContext,
   onRemoveExercise,
+  onSkipExercise,
+  onUnskipExercise,
   onSplitEquipmentSwitch,
 }) {
   const [editingIdx, setEditingIdx] = useState(null);
@@ -6394,6 +6484,15 @@ function GuidedRunView({
                   Average {rirSystem === "rpe" ? "RPE" : "RIR"}: {rirSystem === "rpe" ? Math.round((10 - summary.avgRir) * 10) / 10 : summary.avgRir}
                 </div>
               )}
+              {/* Skip Exercise — purely informational, matching this card's existing factual tone.
+                  Never implies these counted toward anything above; they're excluded from every
+                  number in the stat strip precisely because buildSessionSummary never put them
+                  in `entries` to begin with. */}
+              {summary.skippedExercises?.length > 0 && (
+                <div className="text-xs text-v5-subtext text-center">
+                  Skipped: {summary.skippedExercises.map((exId) => exMap[exId]?.name || exId).join(", ")}
+                </div>
+              )}
             </div>
           )}
         </div>
@@ -6617,7 +6716,11 @@ function GuidedRunView({
   }
 
   const entryForIndex = (idx) => run.sessionEntries.find((se) => se.index === idx)?.entry || null;
-  const currentIdx = run.exercises.findIndex((_, idx) => !entryForIndex(idx));
+  // A skipped slot is "resolved" for navigation purposes exactly like a logged one — the athlete
+  // already made a decision about it, so it's never shown as the active card and never blocks
+  // advancing to the next exercise, even though (unlike a logged one) it has no sessionEntry.
+  const isSkippedIdx = (idx) => !!run.skipped?.[run.exercises[idx]?.workoutSlotId];
+  const currentIdx = run.exercises.findIndex((_, idx) => !entryForIndex(idx) && !isSkippedIdx(idx));
 
   // Superset/giant-set grouping: exercises carry an optional single-letter `group` (set in
   // Build Plan). Two or more *consecutive* plan entries sharing a letter render as A1/A2/A3
@@ -6660,8 +6763,12 @@ function GuidedRunView({
 
   const totalExercises = run.exercises.length;
   const loggedCount = run.sessionEntries.length;
+  const skippedCount = run.exercises.filter((_, idx) => isSkippedIdx(idx)).length;
   const stepNumber = Math.min(currentIdx === -1 ? totalExercises : currentIdx + 1, totalExercises);
-  const progressPct = totalExercises > 0 ? Math.round((loggedCount / totalExercises) * 100) : 0;
+  // A skipped slot is a resolved decision, same as a logged one (see isSkippedIdx's own comment)
+  // — it counts toward how far through the workout the athlete is, just not toward anything
+  // performance-related.
+  const progressPct = totalExercises > 0 ? Math.round(((loggedCount + skippedCount) / totalExercises) * 100) : 0;
   const elapsedSec = Math.max(0, Math.round((nowTick - new Date(run.startedAt).getTime()) / 1000));
   const elapsedLabel = `${Math.floor(elapsedSec / 60)}:${String(elapsedSec % 60).padStart(2, "0")}`;
 
@@ -6852,7 +6959,12 @@ function GuidedRunView({
           const entry = entryForIndex(idx);
           const isLogged = !!entry;
           const isEditing = editingIdx === idx;
-          const isActive = !isLogged && idx === currentIdx;
+          const isSkipped = !isLogged && isSkippedIdx(idx);
+          const isActive = !isLogged && !isSkipped && idx === currentIdx;
+          // Skip is only ever offered for a slot with nothing confirmed yet (see
+          // skipWorkoutExercise's own precondition) — this mirrors removeConfirm's identical
+          // "has real work started here" check used elsewhere in this row.
+          const hasConfirmedSetsHere = !!run.draftByIndex?.[idx]?.confirmedSets?.length;
 
           const label = groupLabel(idx);
 
@@ -6904,6 +7016,14 @@ function GuidedRunView({
                   const finishedTop = topSetOf(entry.sets);
                   const workingCount = countedSets(entry.sets).length;
                   const exName = exMap[currentExId]?.name || currentExId;
+                  // "Partially completed" (task: "stop doing an exercise without losing anything
+                  // I've already done") — purely a display label derived from comparing what was
+                  // actually logged against this slot's own prescribed target, never a stored
+                  // flag: an exercise finished early via Skip Exercise, or via "Finish exercise
+                  // now" on its own, look identical in the data either way, and both deserve the
+                  // same honest label here. A slot with no real prescribed count (e.g. an ad-hoc
+                  // added exercise) never shows this — there's nothing to be "partial" against.
+                  const isPartial = exSlot?.sets > 0 && workingCount < exSlot.sets;
                   return (
                     <SwipeableExerciseRow
                       isOpen={openSwipeIdx === idx}
@@ -6917,6 +7037,11 @@ function GuidedRunView({
                             <div className="flex items-center gap-1.5 text-sm font-bold text-v5-text mb-1">
                               <Check size={14} className="text-v5-success shrink-0" />
                               <span className="truncate">{exName}</span>
+                              {isPartial && (
+                                <span className="shrink-0 text-[10px] font-bold uppercase tracking-widest text-v5-subtext/70">
+                                  Partially completed
+                                </span>
+                              )}
                             </div>
                             <div className="text-xs text-v5-subtext">
                               {workingCount} working set{workingCount === 1 ? "" : "s"} · Best {finishedTop.weight} × {finishedTop.reps} · Volume{" "}
@@ -6963,12 +7088,33 @@ function GuidedRunView({
                     </SwipeableExerciseRow>
                   );
                 })()
+              ) : isSkipped ? (
+                // Skip Exercise — a visibly distinct resolved state, neither the green-check
+                // "logged" summary above nor an upcoming row below. "Log it after all" is always
+                // offered: unskipWorkoutExercise is a no-op-safe pure clear of the mark, nothing
+                // to lose.
+                <div className="flex items-center justify-between gap-3 py-0.5">
+                  <div className="min-w-0 flex items-center gap-1.5 text-sm font-bold text-v5-subtext">
+                    <SkipForward size={14} className="shrink-0 text-v5-subtext/70" />
+                    <span className="truncate">{exMap[currentExId]?.name || currentExId}</span>
+                    <span className="shrink-0 text-[11px] font-bold uppercase tracking-widest text-v5-subtext/70">Skipped</span>
+                  </div>
+                  <button
+                    onClick={() => onUnskipExercise?.(idx)}
+                    className="shrink-0 flex items-center gap-1 text-xs uppercase tracking-widest text-v5-red hover:opacity-80"
+                  >
+                    <Undo2 size={12} /> Log it after all
+                  </button>
+                </div>
               ) : isActive ? (
                 <div className="space-y-2">
                   {/* Non-swipe remove affordance for the exercise currently being worked (task
                       section 7/10) — deliberately NOT wrapped in SwipeableExerciseRow, which never
                       touches the expanded TrainingExerciseCard so it can never fight with
-                      scrolling, typing weight/reps, or tapping a set type. */}
+                      scrolling, typing weight/reps, or tapping a set type. Skip now lives inside
+                      TrainingExerciseCard itself (a full-width "Skip exercise" button next to
+                      Swap exercise, with its own confirmation) — it needs direct access to
+                      confirmedSets/finishExercise to safely preserve already-confirmed work. */}
                   <div className="flex items-center justify-end">
                     <button
                       onClick={() => requestRemoveExercise(idx, exMap[currentExId]?.name || currentExId, false)}
@@ -6998,6 +7144,7 @@ function GuidedRunView({
                       onSplitEquipmentSwitch?.(idx, finishedEntry, newEquipment);
                     }}
                     onSwap={(newExId) => onSwap(idx, newExId)}
+                    onSkip={() => onSkipExercise?.(idx)}
                     sessionContext={run.sessionContext}
                     exIndex={idx}
                     totalExercises={totalExercises}
@@ -7030,6 +7177,22 @@ function GuidedRunView({
                 >
                   <div className="flex items-center justify-between gap-2">
                     <div className="text-base font-medium text-v5-subtext truncate">{exMap[currentExId]?.name || currentExId}</div>
+                    {/* P0 data-loss guard: this row's exercise can have a confirmed-but-not-yet-
+                        finished set (Save Set was tapped here, then the athlete navigated away
+                        without hitting Finish Exercise) — skipWorkoutExercise refuses that case,
+                        so this icon-only Skip (upcoming rows only — the active card's own Skip
+                        exercise button handles the confirmed-sets case itself, via a confirmation
+                        that finishes with whatever's confirmed instead) must not even offer to do
+                        something it will silently no-op on. */}
+                    {!hasConfirmedSetsHere && (
+                      <button
+                        onClick={() => onSkipExercise?.(idx)}
+                        aria-label={`Skip ${exMap[currentExId]?.name || currentExId}`}
+                        className="shrink-0 p-1 -m-1 text-v5-subtext/40 hover:text-v5-red"
+                      >
+                        <SkipForward size={14} />
+                      </button>
+                    )}
                     <button
                       onClick={() => requestRemoveExercise(idx, exMap[currentExId]?.name || currentExId, false)}
                       aria-label={`Remove ${exMap[currentExId]?.name || currentExId}`}
@@ -7084,6 +7247,9 @@ function GuidedRunView({
               <div>• {loggedCount} exercise{loggedCount === 1 ? "" : "s"} completed</div>
               <div>• {workingSetsLogged} working set{workingSetsLogged === 1 ? "" : "s"}</div>
               <div>• {Math.floor(elapsedSec / 60)} min elapsed</div>
+              {skippedCount > 0 && (
+                <div>• {skippedCount} exercise{skippedCount === 1 ? "" : "s"} skipped</div>
+              )}
             </div>
             {incompleteExerciseCount > 0 && (
               <div className="text-xs text-v5-subtext">
