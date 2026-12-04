@@ -77,7 +77,18 @@ export default function PersistenceBoundary() {
         {message && <span role="alert">{message}</span>}
       </div>
       {status?.blocked && <p className="p-6" role="status">Read-only: saved copies need recovery review. Export them before reloading or resolving the conflict.</p>}
-      {admitted.current && <fieldset disabled={!!status?.blocked || !status?.active}>
+      {/* min-w-0: a bare <fieldset> defaults to `min-width: min-content` in browsers (unlike a
+          plain <div>, which shrinks to fit its parent normally) — without this, any wide
+          intrinsic content anywhere inside the editor silently grows the fieldset past the real
+          viewport width, which in turn expands the browser's layout viewport beyond the visual
+          one. Every full-screen `fixed inset-0` modal in the app (Finish Workout, Switch
+          Equipment, Replace Exercise, Skip Exercise) sizes itself off that expanded layout
+          viewport, so its lower portion — including its buttons — can render outside the real
+          tappable screen area. Purely a box-sizing fix: changes nothing visually when nothing
+          overflows, only stops the fieldset from forcing extra width when something does.
+          Confirmed via the sibling production port that this is a real, triggerable defect, not
+          just a latent one — same fieldset, same fix. */}
+      {admitted.current && <fieldset disabled={!!status?.blocked || !status?.active} className="min-w-0">
         <Suspense fallback={<p className="p-6">Opening your saved workout…</p>}><EditorApp /></Suspense>
       </fieldset>}
     </> : <main className="min-h-screen bg-v5-bg text-v5-text p-6 space-y-4">
