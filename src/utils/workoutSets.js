@@ -55,6 +55,12 @@ export function countedSets(sets) {
   return sets.filter((s) => !isWarmup(s));
 }
 
+// "N Set" vs "N Sets" — for the Session Complete stat-tile row, which already pluralizes its
+// adjacent PR tile ("1 PR" vs "2 PRs") but had a hardcoded "Sets" label regardless of count.
+export function setsLabel(count) {
+  return count === 1 ? "Set" : "Sets";
+}
+
 // THE single source of truth for how a saved set's designation should read to a human —
 // combines legacy single-value setType records (including "top"/"backoff" stored directly from
 // before programRole existed) with the newer setType + programRole combination. Never silently

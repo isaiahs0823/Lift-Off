@@ -148,6 +148,25 @@ export function createEditorSession(raw, id = globalThis.crypto.randomUUID()) {
       });
       return { owner: id, revision, initialization, initializationError, original, conflicts, base: [...expected].filter(([key]) => recoverable(key)), observed, failedWrites: [...failures], attempted: [...attempted].filter(([key]) => recoverable(key)) };
     },
+    // Removes only the already-exported `brk-recovery:*` audit records this session loaded —
+    // never liftlog-data, liftlog-active-run, or any other canonical key, and never called
+    // implicitly. The constructor's own re-import of any pre-existing brk-recovery:* key (see
+    // above) is exactly why a conflict otherwise survives forever: nothing ever deleted those
+    // records, so every future session — even a brand-new tab, even after a full close/reopen —
+    // re-read them and started pre-blocked. This is the caller's explicit, export-gated "I've
+    // saved a copy, let a fresh session start clean" action, not a way to dismiss a conflict
+    // no one has reviewed. It bypasses assertOwner()/mutate() on purpose: those paths correctly
+    // refuse to write canonical data while conflicts.length > 0, which is exactly why clearing
+    // the record itself can't go through them. A caller must reload afterward — this never
+    // reactivates the current session, only clears what the next one would otherwise re-import.
+    acknowledgeConflicts() {
+      for (const c of conflicts) {
+        if (!c.recoveryKey) continue;
+        try { raw.removeItem(c.recoveryKey); expected.set(c.recoveryKey, null); } catch { /* best-effort; a leftover record just stays exportable, nothing is lost */ }
+      }
+      conflicts.length = 0;
+      emit();
+    },
   };
   return session;
 }

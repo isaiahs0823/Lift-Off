@@ -103,6 +103,35 @@ it("retains unresolved conflict records across reload without permitting startup
   expect(after.snapshot().blocked).toBe(true); expect(after.recovery().conflicts[0].attempted).toBe("confirmed");
   expect(() => after.storage.setItem("liftlog-data","defaults")).toThrow(); expect(raw.getItem("liftlog-data")).toBe("external");
 });
+
+// Regression for the Dec 22 audit's finding and the consolidated sprint's Phase 1: before
+// acknowledgeConflicts() existed, nothing ever deleted a brk-recovery:* record, so a conflict
+// survived not just one reload but EVERY future session on that origin forever — the only way
+// out was clearing all site data, which the task explicitly forbids.
+it("acknowledgeConflicts clears only the brk-recovery:* record, never canonical data, and lets the next session start clean", () => {
+  const raw=memory({"liftlog-data":"base"}), first=createEditorSession(raw,"first");
+  raw.values.set("liftlog-data","external"); expect(() => first.storage.setItem("liftlog-data","confirmed")).toThrow();
+  const recoveryKey = first.recovery().conflicts[0].recoveryKey;
+  expect(raw.getItem(recoveryKey)).toBeTruthy();
+  first.acknowledgeConflicts();
+  expect(first.snapshot().conflicts).toHaveLength(0);
+  expect(raw.getItem(recoveryKey)).toBeNull(); // the audit record is gone
+  expect(raw.getItem("liftlog-data")).toBe("external"); // canonical data is completely untouched
+  first.revoke();
+  const after = createEditorSession(raw, "next");
+  expect(after.snapshot().blocked).toBe(false); // a fresh session no longer re-imports the cleared record
+  expect(after.snapshot().conflicts).toHaveLength(0);
+});
+
+it("acknowledgeConflicts is a no-op with nothing to clear, and clearing a memory-only conflict record never throws", () => {
+  const raw=memory({"liftlog-data":"base"}), s=createEditorSession(raw,"a");
+  expect(() => s.acknowledgeConflicts()).not.toThrow();
+  raw.values.set("liftlog-data","external"); raw.setItem.mockImplementation(() => {throw Error("quota");});
+  expect(() => s.storage.setItem("liftlog-data","mine")).toThrow();
+  expect(s.recovery().conflicts[0].memoryOnly).toBe(true);
+  expect(() => s.acknowledgeConflicts()).not.toThrow();
+  expect(s.snapshot().conflicts).toHaveLength(0);
+});
 it("retains attempted confirmed data when a revision precheck cannot read storage", () => {
   const raw=memory(), s=createEditorSession(raw,"a"); raw.getItem=()=>{throw Error("unavailable");};
   expect(()=>s.storage.setItem("liftlog-active-run","confirmed work")).toThrow("unavailable");

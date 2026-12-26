@@ -1,5 +1,5 @@
 import { describe, it, expect } from "vitest";
-import { isWarmup, countedSets, getSetDisplayDesignation, hasNotableDesignation, SET_TYPES } from "../workoutSets.js";
+import { isWarmup, countedSets, getSetDisplayDesignation, hasNotableDesignation, SET_TYPES, setsLabel } from "../workoutSets.js";
 
 // Quality Sprint 01 — Fix 1 (beginner warm-up classification). These cover the shared
 // classification/analytics helper every surface (volume, PRs, progression, share cards,
@@ -69,5 +69,18 @@ describe("SET_TYPES data — the full advanced-mode list still includes warm-up 
     const warmup = SET_TYPES.find((t) => t.value === "warmup");
     expect(warmup).toBeTruthy();
     expect(warmup.label).toBe("Warm-up");
+  });
+});
+
+// Regression for the audit's Issue D: the Session Complete stat-tile row's Sets label was a
+// hardcoded "Sets" even at a count of 1, while its sibling PR tile correctly reads "1 PR" / "2 PRs".
+describe("setsLabel — matches the PR tile's own singular/plural convention", () => {
+  it("singularizes at a count of exactly 1", () => {
+    expect(setsLabel(1)).toBe("Set");
+  });
+  it("stays plural at 0 and at any count above 1", () => {
+    expect(setsLabel(0)).toBe("Sets");
+    expect(setsLabel(2)).toBe("Sets");
+    expect(setsLabel(5)).toBe("Sets");
   });
 });

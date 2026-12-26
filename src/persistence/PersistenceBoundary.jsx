@@ -7,6 +7,7 @@ const EditorApp = lazy(() => import("../App.jsx"));
 export default function PersistenceBoundary() {
   const [mode, setMode] = useState("opening"), [attempt, setAttempt] = useState(0);
   const [status, setStatus] = useState(null), [message, setMessage] = useState("");
+  const [exported, setExported] = useState(false);
   const holder = useRef(null);
   const admitted = useRef(false);
   useEffect(() => {
@@ -60,6 +61,17 @@ export default function PersistenceBoundary() {
     const payload = holder.current?.session.recovery();
     const link = document.createElement("a"), url = URL.createObjectURL(new Blob([JSON.stringify(payload, null, 2)], { type: "application/json" }));
     link.href = url; link.download = "brk-persistence-recovery.json"; link.click(); setTimeout(() => URL.revokeObjectURL(url), 1000);
+    setExported(true);
+  };
+  // Only reachable after an explicit export in this visit, and only clears the already-exported
+  // brk-recovery:* audit records — never liftlog-data/liftlog-active-run. Without this, a
+  // recorded conflict has no way back except clearing all site data: the constructor re-reads
+  // any existing brk-recovery:* key into every future session (even a brand-new tab), and
+  // nothing ever deleted one before. See acknowledgeConflicts()'s own comment for why this can't
+  // go through the normal write path.
+  const continueAfterExport = () => {
+    try { holder.current?.session.acknowledgeConflicts(); } catch (error) { setMessage(error.message); return; }
+    window.location.reload();
   };
   return <>
     {LOCAL_ONLY_PREVIEW && <p data-local-preview="true" className="bg-v5-surface text-v5-subtext px-4 py-2 text-xs">Local test preview · Synthetic data · Cloud sync off</p>}
@@ -77,6 +89,13 @@ export default function PersistenceBoundary() {
         {message && <span role="alert">{message}</span>}
       </div>
       {status?.blocked && <p className="p-6" role="status">Read-only: saved copies need recovery review. Export them before reloading or resolving the conflict.</p>}
+      {status?.conflicts?.length > 0 && <section className="p-6 space-y-2">
+        <p className="text-sm">Once you've exported a copy above, you can safely clear this recovery record and let editing start fresh. Nothing in your saved workout data is touched — only the record of this conflict.</p>
+        <button className="underline disabled:opacity-40 disabled:cursor-not-allowed" disabled={!exported} onClick={continueAfterExport}>
+          I've exported — continue safely
+        </button>
+        {!exported && <p className="text-xs text-v5-subtext">Export a copy first to enable this.</p>}
+      </section>}
       {/* min-w-0: a bare <fieldset> defaults to `min-width: min-content` in browsers (unlike a
           plain <div>, which shrinks to fit its parent normally) — without this, any wide
           intrinsic content anywhere inside the editor silently grows the fieldset past the real

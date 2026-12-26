@@ -134,12 +134,13 @@ import { useSupabaseAuth } from "./hooks/useSupabaseAuth.js";
 import { pushWorkoutDataToSupabase, pullWorkoutDataFromSupabase, mergeRemoteIntoLocal } from "./utils/supabaseSync.js";
 import { initialSyncStatus, markSyncStarted, markSyncSuccess, markSyncFailure, MAX_SYNC_ATTEMPTS, retryDelayMs } from "./utils/syncStatus.js";
 import { pushPhotosToSupabase, pullNewPhotosFromSupabase } from "./utils/photoStorage.js";
-import { newWorkoutId, hasUnfinishedWorkout, workoutLogId, collectConfirmedWorkout, completeWorkoutState, advanceProgramForWorkout, writeWorkoutCompletion, stampWorkoutDraft, workoutEntryKey, recoverWorkoutCheckpoint, swapWorkoutExercise, moveWorkoutExercise, skipWorkoutExercise, unskipWorkoutExercise } from "./utils/workoutIntegrity.js";
+import { newWorkoutId, hasUnfinishedWorkout, workoutLogId, collectConfirmedWorkout, completeWorkoutState, advanceProgramForWorkout, writeWorkoutCompletion, stampWorkoutDraft, workoutEntryKey, recoverWorkoutCheckpoint, swapWorkoutExercise, moveWorkoutExercise, skipWorkoutExercise, unskipWorkoutExercise, countIncompleteExercises } from "./utils/workoutIntegrity.js";
 import {
   SET_TYPES,
   PROGRAM_ROLES,
   isWarmup,
   countedSets,
+  setsLabel,
   formatSetCompact,
   rirRpeSuffix,
   formatSetVerbose,
@@ -165,6 +166,7 @@ import ExerciseHistorySheet from "./components/ExerciseHistorySheet.jsx";
 import ProgramBuilder from "./components/ProgramBuilder.jsx";
 import { trainingDayCountLabel, countTrainingDays, renameProgram } from "./utils/programBuilder.js";
 import { isReplacingActiveProgram, applyProgramActivation, applyProgramEnd, applyActiveProgramRename, nextCurrentProgramForStartRun } from "./utils/programActivation.js";
+import { checkForNewerBuild, currentEntryScriptSrc } from "./utils/updateCheck.js";
 
 // B.R.E.A.K. logo (uploaded asset, embedded as data URI so the artifact stays self-contained).
 // Exported so any screen that needs the official mark (e.g. BreakMeaningPage) reuses this exact
@@ -2048,6 +2050,21 @@ export default function LiftLog() {
   }, [loaded]);
   // Prepared and validated under the Web Lock before App or auth initialization.
   const [activeRun, setRenderedActiveRun] = useState(() => persistence.initializedState().active);
+  // Safe update detection (task: "updates are deployed but don't consistently appear"). Checks
+  // every 10 minutes and once on load whether the deployed index.html now points at a different
+  // entry bundle than the one this exact page loaded — never auto-refreshes, and the banner
+  // itself only ever renders while no workout is active (including minimized), so it can never
+  // tempt anyone into reloading away from in-progress work.
+  const [updateAvailable, setUpdateAvailable] = useState(false);
+  const [updateDismissed, setUpdateDismissed] = useState(false);
+  useEffect(() => {
+    const currentEntrySrc = currentEntryScriptSrc();
+    if (!currentEntrySrc) return;
+    const poll = () => checkForNewerBuild({ currentEntrySrc }).then(setUpdateAvailable);
+    poll();
+    const id = setInterval(poll, 10 * 60 * 1000);
+    return () => clearInterval(id);
+  }, []);
   // Lets the athlete navigate to other tabs (Progress, More, Train) mid-workout without losing
   // it — GuidedRunView stays mounted in `activeRun` the whole time, this just controls whether
   // it's the thing currently on screen. Tapping "Exit" mid-workout sets this true instead of
@@ -2991,6 +3008,13 @@ export default function LiftLog() {
     <div className="w-full bg-v5-bg text-v5-text font-sans min-h-[600px]">
       {ratingEvent && <LevelUpScreen event={ratingEvent} onDismiss={() => setRatingEvent(null)} />}
       <Header />
+      {updateAvailable && !updateDismissed && !activeRun && (
+        <div className="bg-v5-elevated text-v5-text px-4 py-2 text-xs flex flex-wrap items-center gap-3 border-b border-white/10">
+          <span>A newer version of BRK Fit is available.</span>
+          <button className="underline font-bold" onClick={() => window.location.reload()}>Refresh now</button>
+          <button className="underline text-v5-subtext ml-auto" onClick={() => setUpdateDismissed(true)}>Dismiss</button>
+        </div>
+      )}
       {/* Only mounted on screens where logging a set is actually possible — an active (not yet
           finished) guided run, the standalone Log tab, or Cardio/conditioning, the three places
           bumpRestTimer is ever called from. Everywhere else (Train browsing, the Start Workout
@@ -6802,7 +6826,7 @@ function GuidedRunView({
                 <div className="grid grid-cols-4 divide-x divide-white/[0.07]">
                   {[
                     { icon: Clock, value: formatSessionDuration(summary.durationSec), label: "Duration" },
-                    { icon: Layers, value: summary.workingSets, label: "Sets" },
+                    { icon: Layers, value: summary.workingSets, label: setsLabel(summary.workingSets) },
                     { icon: BarChart3, value: summary.totalVolume.toLocaleString(), label: "Volume" },
                     { icon: Award, value: sessionPRCount(summary), label: sessionPRCount(summary) === 1 ? "PR" : "PRs" },
                   ].map(({ icon: Icon, value, label }) => (
@@ -7157,12 +7181,7 @@ function GuidedRunView({
   // includes confirmed sets even before Finish Exercise, exactly as final completion does.
   const confirmedEntries = collectConfirmedWorkout(run).sessionEntries;
   const workingSetsLogged = confirmedEntries.reduce((sum, se) => sum + countedSets(se.entry.sets).length, 0);
-  const incompleteExerciseCount = run.exercises.reduce((count, exSlot, idx) => {
-    const target = exSlot?.sets || 0;
-    if (!target) return count;
-    const done = countedSets(confirmedEntries.find((se) => se.index === idx)?.entry.sets || []).length;
-    return done < target ? count + 1 : count;
-  }, 0);
+  const incompleteExerciseCount = countIncompleteExercises(run, confirmedEntries);
 
   return (
     <div className="space-y-6">

@@ -1,5 +1,5 @@
 import { it, expect } from "vitest";
-import { skipWorkoutExercise, unskipWorkoutExercise, swapWorkoutExercise, moveWorkoutExercise, collectConfirmedWorkout, completeWorkoutState } from "../workoutIntegrity.js";
+import { skipWorkoutExercise, unskipWorkoutExercise, swapWorkoutExercise, moveWorkoutExercise, collectConfirmedWorkout, completeWorkoutState, countIncompleteExercises } from "../workoutIntegrity.js";
 
 // Bug report: "no skip option — had to swap exercise or 0 out all the sets so they don't count."
 // Skip is a third, honest option distinct from both: unlike swap it doesn't replace the exercise
@@ -154,4 +154,49 @@ it("one skipped slot and one normally-finished slot together produce exactly one
   const result = completeWorkoutState(state(), completed, summary);
   expect(result.summary.entries.map((e) => e.exId)).toEqual(["leg_press"]);
   expect(result.summary.exerciseCount).toBe(1);
+});
+
+// Regression for the audit's Issue A: a fully-resolved workout (one exercise partially
+// completed via Skip, the other skipped entirely) still warned "2 exercises still have
+// remaining target sets" at the finish-confirmation dialog. Skip is a made decision, not an
+// unfinished one — neither slot should count once it's been skipped.
+it("a fully skipped exercise never counts as incomplete, even with zero confirmed sets", () => {
+  let r = skipWorkoutExercise(run(), 0); // hack_squat skipped, 0 sets logged, target 3
+  r = skipWorkoutExercise(r, 1); // leg_press skipped too, so it's the only other slot
+  const completed = collectConfirmedWorkout(r);
+  expect(countIncompleteExercises(r, completed.sessionEntries)).toBe(0);
+});
+
+it("a partially-skipped exercise (one real set, Skip Remaining Sets) never counts as incomplete — the audit's exact scenario", () => {
+  // hack_squat: one real confirmed set, then Skip Remaining Sets. The app's own confirmSkip
+  // handler treats "something's already confirmed" identically to "Finish Exercise Now" — it
+  // calls finishExercise(), which lands the slot in the raw run.sessionEntries exactly like
+  // recordRunEntry does, never through skipWorkoutExercise (which correctly refuses to touch a
+  // slot holding a confirmed set — that P0 guard is untouched by this fix). leg_press: skipped
+  // outright with zero sets. This is the audit's reproduction (bench 60x8, skip remaining sets,
+  // then skip the next exercise entirely) — both exercises are resolved, so the warning is 0.
+  let r = skipWorkoutExercise(run(), 1); // leg_press skipped outright
+  r = {
+    ...r,
+    sessionEntries: [{ index: 0, exId: "hack_squat", entry: { exId: "hack_squat", sets: [hackSquatSet] }, writeState: "prepared", recoveryBases: [] }],
+  };
+  const completed = collectConfirmedWorkout(r);
+  expect(completed.sessionEntries.find((se) => se.index === 0).entry.sets).toHaveLength(1);
+  expect(countIncompleteExercises(r, completed.sessionEntries)).toBe(0);
+});
+
+it("an exercise still actively being logged (saved sets, not yet Finished or Skipped) still counts as incomplete", () => {
+  // One real set typed/saved into the draft but the athlete hasn't tapped Finish Exercise Now
+  // or Skip yet — nothing in the raw run.sessionEntries, only collectConfirmedWorkout's own
+  // draft fallback. This must still warn: no decision has actually been made about this slot.
+  const r = { ...run(), draftByIndex: { 0: { confirmedSets: [hackSquatSet], reps: 10, entryDate: time, updatedAt: time } } };
+  const completed = collectConfirmedWorkout(r);
+  expect(completed.sessionEntries.find((se) => se.index === 0).entry.sets).toHaveLength(1);
+  expect(countIncompleteExercises(r, completed.sessionEntries)).toBe(2); // both still short of their 3-set target
+});
+
+it("an exercise that is genuinely short of target and was never skipped still counts as incomplete", () => {
+  const r = run(); // neither slot skipped, neither has a confirmed entry
+  const completed = collectConfirmedWorkout(r);
+  expect(countIncompleteExercises(r, completed.sessionEntries)).toBe(2);
 });

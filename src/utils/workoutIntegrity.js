@@ -1,5 +1,7 @@
 // Session-boundary rules. Typed inputs are drafts; confirmedSets are saved athlete work.
 // Keep these transitions pure so retries and recovery can be exercised without browser data.
+import { countedSets } from "./workoutSets.js";
+
 export function newWorkoutId() {
   return globalThis.crypto?.randomUUID?.() || `${Date.now()}_${Math.random().toString(36).slice(2)}`;
 }
@@ -75,6 +77,26 @@ export function collectConfirmedWorkout(run, now = new Date().toISOString()) {
   });
   return { ...run, sessionEntries: [...entries.values()].sort((a, b) => a.index - b.index) };
 }
+
+// How many prescribed exercises still fall short of their target set count, for the
+// finish-workout warning. An exercise the athlete resolved — Skipped outright (run.skipped,
+// zero sets ever logged) or explicitly finished early with fewer sets than target ("Finish
+// Exercise Now", or Skip Remaining Sets once something was confirmed, which finishExercise()
+// treats identically — both land the slot in the raw run.sessionEntries) — is a made decision,
+// not an unfinished one, so it never counts here even though it's short of target. Only a slot
+// still actively mid-exercise (present solely via collectConfirmedWorkout's own draft fallback,
+// never written to the raw sessionEntries) counts as genuinely unresolved.
+export function countIncompleteExercises(run, confirmedEntries) {
+  return (run.exercises || []).reduce((count, exSlot, idx) => {
+    const target = exSlot?.sets || 0;
+    if (!target) return count;
+    if (run.skipped?.[exSlot?.workoutSlotId]) return count;
+    if (run.sessionEntries?.some((se) => se.index === idx)) return count;
+    const done = countedSets(confirmedEntries.find((se) => se.index === idx)?.entry.sets || []).length;
+    return done < target ? count + 1 : count;
+  }, 0);
+}
+
 function reconcileEntry(canonical, candidate, bases = []) {
   if (!canonical) return candidate;
   if (workoutEntryKey(canonical) === workoutEntryKey(candidate)) return canonical;

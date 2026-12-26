@@ -188,7 +188,15 @@ export function generatePostWorkoutReview(summary, evidence = null) {
   if (lines.length === 0) {
     lines.push("Session logged. No prior comparable session yet to grade it against — that baseline starts now.");
   }
-  lines.push(lines.length > 1 || prCount > 0 ? "Leave it alone. Recover and repeat." : "Nothing to adjust. Recover and repeat.");
+  // A concrete "try more weight next time" suggestion (rendered separately in the recap's Next
+  // time card) directly contradicts "leave it alone" / "recover and repeat" read side by side —
+  // say "apply it" instead of "don't change anything" whenever one exists.
+  const hasLoadBumpSuggestion = recap?.perExercise?.some((e) => e.nextTime?.weight != null) ?? false;
+  if (hasLoadBumpSuggestion) {
+    lines.push("Apply the suggested bump next time and recover well in between.");
+  } else {
+    lines.push(lines.length > 1 || prCount > 0 ? "Leave it alone. Recover and repeat." : "Nothing to adjust. Recover and repeat.");
+  }
   return { message: lines.join(" ") };
 }
 
