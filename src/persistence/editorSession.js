@@ -148,24 +148,47 @@ export function createEditorSession(raw, id = globalThis.crypto.randomUUID()) {
       });
       return { owner: id, revision, initialization, initializationError, original, conflicts, base: [...expected].filter(([key]) => recoverable(key)), observed, failedWrites: [...failures], attempted: [...attempted].filter(([key]) => recoverable(key)) };
     },
-    // Removes only the already-exported `brk-recovery:*` audit records this session loaded —
-    // never liftlog-data, liftlog-active-run, or any other canonical key, and never called
+    // Un-blocks future sessions without ever deleting a conflict's recovery record — never
+    // liftlog-data, liftlog-active-run, or any other canonical key either, and never called
     // implicitly. The constructor's own re-import of any pre-existing brk-recovery:* key (see
     // above) is exactly why a conflict otherwise survives forever: nothing ever deleted those
     // records, so every future session — even a brand-new tab, even after a full close/reopen —
     // re-read them and started pre-blocked. This is the caller's explicit, export-gated "I've
-    // saved a copy, let a fresh session start clean" action, not a way to dismiss a conflict
-    // no one has reviewed. It bypasses assertOwner()/mutate() on purpose: those paths correctly
-    // refuse to write canonical data while conflicts.length > 0, which is exactly why clearing
-    // the record itself can't go through them. A caller must reload afterward — this never
-    // reactivates the current session, only clears what the next one would otherwise re-import.
+    // saved a copy, let a fresh session start clean" action, not a way to dismiss a conflict no
+    // one has reviewed — and the caller's own export is a fire-and-forget browser download that
+    // can silently fail or be canceled with no way for this code to know, so this function must
+    // not treat "the caller says they exported" as proof a real backup exists anywhere else.
+    // Instead of removeItem, each record is ARCHIVED: renamed from brk-recovery:* (which the
+    // constructor's scan matches and re-blocks on) to brk-recovery-archived:* (which it does
+    // not) with its exact original JSON preserved byte-for-byte. The record keeps existing in
+    // storage — forever, through every future successful reinitialization — just under a key
+    // that no longer blocks anything. A record only drops out of the live `conflicts` list once
+    // its archived copy is written AND verified; if that write fails (quota, storage disabled),
+    // the original key is left untouched and the conflict stays in the list, so the session
+    // stays correctly blocked rather than silently losing the one durable copy of it. A
+    // memory-only record (the original write/verify never even succeeded — see check()'s own
+    // catch branch) has nothing in storage to lose, so it's always safe to drop immediately.
+    // Bypasses assertOwner()/mutate() on purpose: those paths correctly refuse to write canonical
+    // data while conflicts.length > 0, which is exactly why clearing a record itself can't go
+    // through them. A caller must reload afterward — this never reactivates the current session,
+    // only clears what the next one would otherwise re-import.
     acknowledgeConflicts() {
+      const remaining = [];
       for (const c of conflicts) {
-        if (!c.recoveryKey) continue;
-        try { raw.removeItem(c.recoveryKey); expected.set(c.recoveryKey, null); } catch { /* best-effort; a leftover record just stays exportable, nothing is lost */ }
+        if (!c.recoveryKey) continue; // memory-only: nothing persisted, nothing to lose
+        try {
+          const payload = raw.getItem(c.recoveryKey);
+          if (payload == null) { expected.set(c.recoveryKey, null); continue; } // already gone — nothing left to archive or block on
+          const archiveKey = c.recoveryKey.replace(/^brk-recovery:/, "brk-recovery-archived:");
+          raw.setItem(archiveKey, payload);
+          if (raw.getItem(archiveKey) !== payload) throw new Error("Archived copy not verified");
+          raw.removeItem(c.recoveryKey);
+          expected.set(c.recoveryKey, null);
+        } catch { remaining.push(c); } // could not safely preserve a copy elsewhere — keep blocking rather than risk losing the only one
       }
-      conflicts.length = 0;
+      conflicts.length = 0; conflicts.push(...remaining);
       emit();
+      return { acknowledged: conflicts.length === 0, remaining: conflicts.length };
     },
   };
   return session;

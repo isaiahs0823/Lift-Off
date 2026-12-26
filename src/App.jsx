@@ -2052,9 +2052,11 @@ export default function LiftLog() {
   const [activeRun, setRenderedActiveRun] = useState(() => persistence.initializedState().active);
   // Safe update detection (task: "updates are deployed but don't consistently appear"). Checks
   // every 10 minutes and once on load whether the deployed index.html now points at a different
-  // entry bundle than the one this exact page loaded — never auto-refreshes, and the banner
-  // itself only ever renders while no workout is active (including minimized), so it can never
-  // tempt anyone into reloading away from in-progress work.
+  // entry bundle than the one this exact page loaded — never auto-refreshes. The banner itself
+  // only ever renders while no workout is active (including minimized) AND durability.blocked
+  // is false (no unresolved persistence conflict) AND durability.pending/.error are both falsy
+  // (no in-flight or failed write) — so a manual "Refresh now" tap can never be offered while
+  // there's anything on this page a reload could lose or that still needs resolving first.
   const [updateAvailable, setUpdateAvailable] = useState(false);
   const [updateDismissed, setUpdateDismissed] = useState(false);
   useEffect(() => {
@@ -3008,7 +3010,7 @@ export default function LiftLog() {
     <div className="w-full bg-v5-bg text-v5-text font-sans min-h-[600px]">
       {ratingEvent && <LevelUpScreen event={ratingEvent} onDismiss={() => setRatingEvent(null)} />}
       <Header />
-      {updateAvailable && !updateDismissed && !activeRun && (
+      {updateAvailable && !updateDismissed && !activeRun && !durability.blocked && !durability.error && !durability.pending && (
         <div className="bg-v5-elevated text-v5-text px-4 py-2 text-xs flex flex-wrap items-center gap-3 border-b border-white/10">
           <span>A newer version of BRK Fit is available.</span>
           <button className="underline font-bold" onClick={() => window.location.reload()}>Refresh now</button>

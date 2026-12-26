@@ -108,19 +108,26 @@ it("retains unresolved conflict records across reload without permitting startup
 // acknowledgeConflicts() existed, nothing ever deleted a brk-recovery:* record, so a conflict
 // survived not just one reload but EVERY future session on that origin forever — the only way
 // out was clearing all site data, which the task explicitly forbids.
-it("acknowledgeConflicts clears only the brk-recovery:* record, never canonical data, and lets the next session start clean", () => {
+it("acknowledgeConflicts archives (never deletes) the brk-recovery:* record, never touches canonical data, and lets the next session start clean", () => {
   const raw=memory({"liftlog-data":"base"}), first=createEditorSession(raw,"first");
   raw.values.set("liftlog-data","external"); expect(() => first.storage.setItem("liftlog-data","confirmed")).toThrow();
   const recoveryKey = first.recovery().conflicts[0].recoveryKey;
-  expect(raw.getItem(recoveryKey)).toBeTruthy();
+  const originalPayload = raw.getItem(recoveryKey);
+  expect(originalPayload).toBeTruthy();
   first.acknowledgeConflicts();
   expect(first.snapshot().conflicts).toHaveLength(0);
-  expect(raw.getItem(recoveryKey)).toBeNull(); // the audit record is gone
+  expect(raw.getItem(recoveryKey)).toBeNull(); // the live, blocking key is gone
+  const archiveKey = recoveryKey.replace("brk-recovery:", "brk-recovery-archived:");
+  expect(raw.getItem(archiveKey)).toBe(originalPayload); // but the exact record is preserved, not lost
   expect(raw.getItem("liftlog-data")).toBe("external"); // canonical data is completely untouched
   first.revoke();
   const after = createEditorSession(raw, "next");
-  expect(after.snapshot().blocked).toBe(false); // a fresh session no longer re-imports the cleared record
+  expect(after.snapshot().blocked).toBe(false); // a fresh session no longer re-imports the archived record
   expect(after.snapshot().conflicts).toHaveLength(0);
+  // Phase 1's explicit requirement: "preserve recoverable copies through successful
+  // reinitialization" — the archived copy is still sitting in storage after that fresh session
+  // initialized successfully, not merely before it.
+  expect(raw.getItem(archiveKey)).toBe(originalPayload);
 });
 
 it("acknowledgeConflicts is a no-op with nothing to clear, and clearing a memory-only conflict record never throws", () => {
@@ -131,6 +138,74 @@ it("acknowledgeConflicts is a no-op with nothing to clear, and clearing a memory
   expect(s.recovery().conflicts[0].memoryOnly).toBe(true);
   expect(() => s.acknowledgeConflicts()).not.toThrow();
   expect(s.snapshot().conflicts).toHaveLength(0);
+});
+
+// Final pre-release safety review, item 1: a canceled/unsuccessful export must never let
+// acknowledgeConflicts destroy the only durable copy of a conflict. These four cases are the
+// ones named explicitly: failed removals, a stale/already-gone session, repeated conflicts, and
+// recovery interrupted partway through.
+it("failed removal: if the archive write can't be verified, the original record is left intact and the conflict keeps blocking", () => {
+  const raw=memory({"liftlog-data":"base"}), s=createEditorSession(raw,"a");
+  raw.values.set("liftlog-data","external"); expect(() => s.storage.setItem("liftlog-data","confirmed")).toThrow();
+  const recoveryKey = s.recovery().conflicts[0].recoveryKey;
+  const originalPayload = raw.getItem(recoveryKey);
+  const archiveKey = recoveryKey.replace("brk-recovery:", "brk-recovery-archived:");
+  // The archive write silently fails to actually land (simulates a quota/storage fault that
+  // doesn't throw but also doesn't take) — readback won't match, so it must be treated as failed.
+  raw.setItem.mockImplementation((k, v) => { if (k !== archiveKey) raw.values.set(k, v); });
+  const result = s.acknowledgeConflicts();
+  expect(result.remaining).toBe(1);
+  expect(s.snapshot().conflicts).toHaveLength(1); // still blocking — nothing was silently lost
+  expect(raw.getItem(recoveryKey)).toBe(originalPayload); // original record untouched, never removed
+});
+
+it("stale session: a recovery key already removed by something else is treated as resolved, never re-archived as garbage", () => {
+  const raw=memory({"liftlog-data":"base"}), s=createEditorSession(raw,"a");
+  raw.values.set("liftlog-data","external"); expect(() => s.storage.setItem("liftlog-data","confirmed")).toThrow();
+  const recoveryKey = s.recovery().conflicts[0].recoveryKey;
+  raw.values.delete(recoveryKey); // simulates another tab/cleanup pass having already removed it
+  expect(() => s.acknowledgeConflicts()).not.toThrow();
+  expect(s.snapshot().conflicts).toHaveLength(0);
+  const archiveKey = recoveryKey.replace("brk-recovery:", "brk-recovery-archived:");
+  expect(raw.getItem(archiveKey)).toBeNull(); // never wrote a bogus "null" archive for a record that was already gone
+});
+
+it("repeated conflicts: multiple records re-imported from earlier sessions are archived independently, and one failure doesn't affect the others", () => {
+  // Once a session is already blocked (conflicts.length > 0), assertOwner() refuses every
+  // further write, so a single live session can never accumulate a second conflict via
+  // storage.setItem — the real way multiple conflicts coexist is exactly what the constructor's
+  // own re-import loop handles: two separate brk-recovery:* records left by earlier
+  // sessions/tabs, both re-imported into one new session's conflicts array at once.
+  const key1 = "brk-recovery:earlier-a:1", key2 = "brk-recovery:earlier-b:1";
+  const payload1 = JSON.stringify({ key: "liftlog-data", base: "base", attempted: "x1", observed: "y1", owner: "earlier-a", revision: 0 });
+  const payload2 = JSON.stringify({ key: "liftlog-active-run", base: "base", attempted: "x2", observed: "y2", owner: "earlier-b", revision: 0 });
+  const raw = memory({ "liftlog-data": "base", [key1]: payload1, [key2]: payload2 });
+  const s = pendingSession(raw, "a"); // not initialized — blocked sessions never reach initialize()
+  expect(s.snapshot().conflicts).toHaveLength(2);
+  const archive1 = key1.replace("brk-recovery:", "brk-recovery-archived:"), archive2 = key2.replace("brk-recovery:", "brk-recovery-archived:");
+  // Only the second record's archive write fails — the first must still succeed independently.
+  raw.setItem.mockImplementation((k, v) => { if (k !== archive2) raw.values.set(k, v); });
+  const result = s.acknowledgeConflicts();
+  expect(result.remaining).toBe(1);
+  expect(raw.getItem(key1)).toBeNull(); expect(raw.getItem(archive1)).toBe(payload1); // first: fully archived
+  expect(raw.getItem(key2)).toBe(payload2); expect(raw.getItem(archive2)).toBeNull(); // second: left exactly as it was
+  expect(s.snapshot().conflicts).toHaveLength(1);
+});
+
+it("interrupted recovery: a reload between acknowledging and full reinitialization still starts clean, with the archived copy intact", () => {
+  const raw=memory({"liftlog-data":"base"}), first=createEditorSession(raw,"first");
+  raw.values.set("liftlog-data","external"); expect(() => first.storage.setItem("liftlog-data","confirmed")).toThrow();
+  const recoveryKey = first.recovery().conflicts[0].recoveryKey;
+  const originalPayload = raw.getItem(recoveryKey);
+  first.acknowledgeConflicts();
+  // Simulate the tab being closed/reloaded immediately after acknowledging, before this
+  // session object is ever used again — revoke without calling anything else on `first`.
+  first.revoke();
+  const archiveKey = recoveryKey.replace("brk-recovery:", "brk-recovery-archived:");
+  const resumed = createEditorSession(raw, "resumed");
+  expect(resumed.snapshot().blocked).toBe(false);
+  expect(resumed.snapshot().conflicts).toHaveLength(0);
+  expect(raw.getItem(archiveKey)).toBe(originalPayload); // survived the interruption untouched
 });
 it("retains attempted confirmed data when a revision precheck cannot read storage", () => {
   const raw=memory(), s=createEditorSession(raw,"a"); raw.getItem=()=>{throw Error("unavailable");};
