@@ -166,7 +166,7 @@ import ExerciseHistorySheet from "./components/ExerciseHistorySheet.jsx";
 import ProgramBuilder from "./components/ProgramBuilder.jsx";
 import { trainingDayCountLabel, countTrainingDays, renameProgram } from "./utils/programBuilder.js";
 import { isReplacingActiveProgram, applyProgramActivation, applyProgramEnd, applyActiveProgramRename, nextCurrentProgramForStartRun } from "./utils/programActivation.js";
-import { checkForNewerBuild, currentEntryScriptSrc } from "./utils/updateCheck.js";
+import { currentEntryScriptSrc, createForegroundUpdateChecker } from "./utils/updateCheck.js";
 
 // B.R.E.A.K. logo (uploaded asset, embedded as data URI so the artifact stays self-contained).
 // Exported so any screen that needs the official mark (e.g. BreakMeaningPage) reuses this exact
@@ -2051,21 +2051,38 @@ export default function LiftLog() {
   // Prepared and validated under the Web Lock before App or auth initialization.
   const [activeRun, setRenderedActiveRun] = useState(() => persistence.initializedState().active);
   // Safe update detection (task: "updates are deployed but don't consistently appear"). Checks
-  // every 10 minutes and once on load whether the deployed index.html now points at a different
-  // entry bundle than the one this exact page loaded — never auto-refreshes. The banner itself
-  // only ever renders while no workout is active (including minimized) AND durability.blocked
-  // is false (no unresolved persistence conflict) AND durability.pending/.error are both falsy
-  // (no in-flight or failed write) — so a manual "Refresh now" tap can never be offered while
-  // there's anything on this page a reload could lose or that still needs resolving first.
+  // every 10 minutes, once on load, AND whenever BRK returns to the foreground (visibilitychange/
+  // pageshow/focus — the same trio RestTimer/WorkoutTimer already use for their own backgrounding
+  // reconciliation), whether the deployed index.html now points at a different entry bundle than
+  // the one this exact page loaded — never auto-refreshes. createForegroundUpdateChecker de-dupes
+  // and throttles so three listeners firing for the same real "came back to the foreground"
+  // moment (or someone rapidly switching apps) still only ever costs one network request per
+  // minIntervalMs, not one per event. The banner itself only ever renders while no workout is
+  // active (including minimized) AND durability.blocked is false (no unresolved persistence
+  // conflict) AND durability.pending/.error are both falsy (no in-flight or failed write) — so a
+  // manual "Refresh now" tap can never be offered while there's anything on this page a reload
+  // could lose or that still needs resolving first. The check itself still runs unconditionally
+  // (matching the pre-existing periodic poll's own behavior) — only showing the result is gated.
   const [updateAvailable, setUpdateAvailable] = useState(false);
   const [updateDismissed, setUpdateDismissed] = useState(false);
   useEffect(() => {
     const currentEntrySrc = currentEntryScriptSrc();
     if (!currentEntrySrc) return;
-    const poll = () => checkForNewerBuild({ currentEntrySrc }).then(setUpdateAvailable);
-    poll();
-    const id = setInterval(poll, 10 * 60 * 1000);
-    return () => clearInterval(id);
+    const checkNow = createForegroundUpdateChecker({ currentEntrySrc, onResult: setUpdateAvailable });
+    checkNow();
+    const id = setInterval(checkNow, 10 * 60 * 1000);
+    const onForeground = () => {
+      if (document.visibilityState === "visible") checkNow();
+    };
+    document.addEventListener("visibilitychange", onForeground);
+    window.addEventListener("pageshow", onForeground);
+    window.addEventListener("focus", onForeground);
+    return () => {
+      clearInterval(id);
+      document.removeEventListener("visibilitychange", onForeground);
+      window.removeEventListener("pageshow", onForeground);
+      window.removeEventListener("focus", onForeground);
+    };
   }, []);
   // Lets the athlete navigate to other tabs (Progress, More, Train) mid-workout without losing
   // it — GuidedRunView stays mounted in `activeRun` the whole time, this just controls whether

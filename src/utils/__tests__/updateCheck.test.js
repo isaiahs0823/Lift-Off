@@ -1,5 +1,5 @@
-import { describe, it, expect, vi } from "vitest";
-import { extractEntryScriptSrc, checkForNewerBuild } from "../updateCheck.js";
+import { describe, it, expect, vi, beforeEach, afterEach } from "vitest";
+import { extractEntryScriptSrc, checkForNewerBuild, createForegroundUpdateChecker } from "../updateCheck.js";
 
 // Regression for the consolidated sprint's Phase 2: updates reaching one deployment
 // (brk-fit-isolated-preview) didn't reliably surface to the user's installed app, and a
@@ -49,5 +49,79 @@ describe("checkForNewerBuild", () => {
     const fetchImpl = vi.fn();
     expect(await checkForNewerBuild({ fetchImpl, currentEntrySrc: null })).toBe(false);
     expect(fetchImpl).not.toHaveBeenCalled();
+  });
+});
+
+// Regression for the Dec-29 "update detection on app resume" repair: visibilitychange/pageshow/
+// focus can all fire within milliseconds of the same real foreground event, and repeatedly
+// switching apps shouldn't repeatedly hit the network either — this must never turn into one
+// fetch per listener per resume, or an unbounded fetch rate under rapid app-switching.
+describe("createForegroundUpdateChecker", () => {
+  const htmlFor = (src) => `<script type="module" crossorigin src="${src}"></script>`;
+
+  beforeEach(() => {
+    vi.useFakeTimers();
+  });
+  afterEach(() => {
+    vi.useRealTimers();
+  });
+
+  it("de-dupes overlapping calls into a single in-flight network request", async () => {
+    let resolveFetch;
+    const fetchImpl = vi.fn(() => new Promise((resolve) => { resolveFetch = resolve; }));
+    const onResult = vi.fn();
+    const checkNow = createForegroundUpdateChecker({ fetchImpl, currentEntrySrc: "/assets/index-OLD.js", onResult });
+
+    const p1 = checkNow();
+    const p2 = checkNow(); // simulates visibilitychange + focus firing together
+    const p3 = checkNow(); // simulates pageshow firing a moment later, still before the first resolves
+    expect(fetchImpl).toHaveBeenCalledTimes(1);
+
+    resolveFetch({ ok: true, text: () => Promise.resolve(htmlFor("/assets/index-OLD.js")) });
+    await Promise.all([p1, p2, p3]);
+    expect(fetchImpl).toHaveBeenCalledTimes(1);
+    expect(onResult).toHaveBeenCalledTimes(1);
+  });
+
+  it("throttles repeated calls within minIntervalMs to at most one real check", async () => {
+    const fetchImpl = vi.fn().mockResolvedValue({ ok: true, text: () => Promise.resolve(htmlFor("/assets/index-OLD.js")) });
+    const onResult = vi.fn();
+    const checkNow = createForegroundUpdateChecker({ fetchImpl, currentEntrySrc: "/assets/index-OLD.js", minIntervalMs: 15000, onResult });
+
+    await checkNow();
+    expect(fetchImpl).toHaveBeenCalledTimes(1);
+
+    await checkNow(); // immediately again — simulates rapid app-switching
+    await checkNow();
+    expect(fetchImpl).toHaveBeenCalledTimes(1);
+    expect(onResult).toHaveBeenCalledTimes(1);
+  });
+
+  it("allows a new check once minIntervalMs has genuinely elapsed", async () => {
+    const fetchImpl = vi.fn().mockResolvedValue({ ok: true, text: () => Promise.resolve(htmlFor("/assets/index-OLD.js")) });
+    const checkNow = createForegroundUpdateChecker({ fetchImpl, currentEntrySrc: "/assets/index-OLD.js", minIntervalMs: 15000 });
+
+    await checkNow();
+    expect(fetchImpl).toHaveBeenCalledTimes(1);
+
+    vi.advanceTimersByTime(15001);
+    await checkNow();
+    expect(fetchImpl).toHaveBeenCalledTimes(2);
+  });
+
+  it("still reports true when a genuinely newer build is found via a foreground-triggered check", async () => {
+    const fetchImpl = vi.fn().mockResolvedValue({ ok: true, text: () => Promise.resolve(htmlFor("/assets/index-NEW.js")) });
+    const onResult = vi.fn();
+    const checkNow = createForegroundUpdateChecker({ fetchImpl, currentEntrySrc: "/assets/index-OLD.js", onResult });
+    await checkNow();
+    expect(onResult).toHaveBeenCalledWith(true);
+  });
+
+  it("never throws and still calls onResult(false) when offline/the network call fails", async () => {
+    const fetchImpl = vi.fn().mockRejectedValue(new Error("offline"));
+    const onResult = vi.fn();
+    const checkNow = createForegroundUpdateChecker({ fetchImpl, currentEntrySrc: "/assets/index-OLD.js", onResult });
+    await expect(checkNow()).resolves.toBe(false);
+    expect(onResult).toHaveBeenCalledWith(false);
   });
 });
