@@ -2063,6 +2063,23 @@ export default function LiftLog() {
   // manual "Refresh now" tap can never be offered while there's anything on this page a reload
   // could lose or that still needs resolving first. The check itself still runs unconditionally
   // (matching the pre-existing periodic poll's own behavior) — only showing the result is gated.
+  const [refreshNotice, setRefreshNotice] = useState("");
+  function refreshBlock(run, status, online) {
+    if (run) return "Finish your workout before refreshing.";
+    if (status.blocked || status.error) return "Resolve the save issue before refreshing.";
+    if (status.pending) return "Wait for saving to finish.";
+    if (!online) return "Reconnect to the internet before refreshing.";
+    return "";
+  }
+  const refreshReason = refreshBlock(activeRun, durability, true);
+  function refreshApp() {
+    const reason = refreshBlock(activeRunRef.current, persistence.snapshot(), navigator.onLine);
+    if (reason) return setRefreshNotice(reason);
+    if (!window.confirm("Reload BRK Fit from this address? Any unsaved edits will be lost.")) return;
+    const latest = refreshBlock(activeRunRef.current, persistence.snapshot(), navigator.onLine);
+    if (latest) return setRefreshNotice(latest);
+    window.location.reload();
+  }
   const [updateAvailable, setUpdateAvailable] = useState(false);
   const [updateDismissed, setUpdateDismissed] = useState(false);
   useEffect(() => {
@@ -3191,7 +3208,18 @@ export default function LiftLog() {
               />
             )}
             {tab === "more" && (
-              <MoreTab state={state} updateState={updateState} onNavigate={setTab} auth={auth} syncStatus={syncStatus} onRetrySync={retrySyncNow} />
+              <>
+                <div className="mx-4 my-3 rounded-xl border border-white/10 bg-v5-elevated p-3">
+                  <button type="button" className="min-h-[44px] w-full text-sm font-bold text-v5-text disabled:opacity-50"
+                    disabled={!!refreshReason} onClick={refreshApp} aria-describedby="refresh-help">
+                    Refresh app
+                  </button>
+                  <p id="refresh-help" role="status" className="text-center text-xs text-v5-subtext">
+                    {refreshReason || refreshNotice || "Reload the latest version available at this address."}
+                  </p>
+                </div>
+                <MoreTab state={state} updateState={updateState} onNavigate={setTab} auth={auth} syncStatus={syncStatus} onRetrySync={retrySyncNow} />
+              </>
             )}
             {tab === "log" && (
               <LogTab
